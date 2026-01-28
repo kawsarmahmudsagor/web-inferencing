@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Sky Segmentation (ONNX Mobile)</title>
+
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort.min.js"></script>
+
+<style>
+  body {
+    margin: 0;
+    background: #0f0f0f;
+    color: white;
+    font-family: sans-serif;
+    text-align: center;
+  }
+
+  #container {
+    position: relative;
+    max-width: 640px;
+    margin: auto;
+  }
+
+  video, canvas {
+    width: 100%;
+    height: auto;
+    border-radius: 10px;
+  }
+
+  canvas {
+    position: absolute;
+    top: 0;
+    left: 0;
+    pointer-events: none;
+  }
+
+  #label {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    background: rgba(0, 140, 255, 0.9);
+    padding: 6px 10px;
+    border-radius: 6px;
+    font-weight: bold;
+    display: none;
+  }
+
+  button {
+    margin: 12px;
+    padding: 10px 18px;
+    font-size: 16px;
+    background: #2ecc71;
+    border: none;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+</style>
+</head>
+
+<body>
+<h3>Sky Segmentation (ONNX · Mobile)</h3>
+
+<div id="container">
+  <video id="video" autoplay muted playsinline></video>
+  <canvas id="canvas"></canvas>
+  <div id="label">SKY</div>
+</div>
+
+<button id="switch">Switch Camera</button>
+
+<script>
+const video = document.getElementById("video");
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d");
+const label = document.getElementById("label");
+
+let session = null;
+let facingMode = "environment";
+
+// ================= LOAD MODEL =================
+async function loadModel() {
+  session = await ort.InferenceSession.create("best.onnx", {
+    executionProviders: ["wasm"],
+    graphOptimizationLevel: "all"
+  });
+  console.log("Model loaded");
+}
+loadModel();
+
+// ================= CAMERA =================
+async function startCamera() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: { ideal: facingMode } },
+    audio: false
+  });
+  video.srcObject = stream;
+  await video.play();
+}
+
+document.getElementById("switch").onclick = async () => {
+  facingMode = facingMode === "environment" ? "user" : "environment";
+  video.srcObject.getTracks().forEach(t => t.stop());
+  await startCamera();
+};
+
+// ================= HELPERS =================
+function sigmoid(x) {
+  return 1 / (1 + Math.exp(-x));
+}
+
+// Strong sky color filter (kills floor / indoor false positives)
+function isSkyColor(r, g, b) {
+  return (
+    b > 120 &&
+    b > r + 20 &&
+    b > g + 20 &&
+    (r + g + b) / 3 > 100
+  );
+}
+
+// ================= PREPROCESS =================
+function preprocess(video) {
+  const W = 320, H = 320;
+  const tmp = document.createElement("canvas");
+  tmp.width = W;
+  tmp.height = H;
+  const tctx = tmp.getContext("2d");
+  tctx.drawImage(video, 0, 0, W, H);
+
+  const img = tctx.getImageData(0, 0, W, H);
+  const data = img.data;
+  const input = new Float32Array(1 * 3 * W * H);
+
+  for (let i = 0; i < W * H; i++) {
+    input[i] = data[i * 4] / 255;
+    input[W * H + i] = data[i * 4 + 1] / 255;
+    input[2 * W * H + i] = data[i * 4 + 2] / 255;
+  }
+
+  return { tensor: new ort.Tensor("float32", input, [1,3,H,W]), frame: img };
+}
+
+// ================= MAIN LOOP =================
+async function segmentFrame() {
+  if (!session || video.readyState < 2) {
+    requestAnimationFrame(segmentFrame);
+    return;
+  }
+
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+
+  const { tensor, frame } = preprocess(video);
+  const feeds = {};
+  feeds[session.inputNames[0]] = tensor;
+
+  const outputs = await session.run(feeds);
+  const proto = outputs[session.outputNames[1]]; // [1,32,80,80]
+  const [_, C, H, W] = proto.dims;
+
+  const mask = new Uint8ClampedArray(H * W * 4);
+  let skyPixels = 0;
+  const totalPixels = H * W;
+
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      let sum = 0;
+      for (let c = 0; c < C; c++) {
+        sum += proto.data[c * H * W + y * W + x];
+      }
+
+      const prob = sigmoid(sum);
+      const idx = (y * W + x) * 4;
+
+      // sample original pixel
+      const fx = Math.floor(x * frame.width / W);
+      const fy = Math.floor(y * frame.height / H);
+      const fidx = (fy * frame.width + fx) * 4;
+
+      const r = frame.data[fidx];
+      const g = frame.data[fidx + 1];
+      const b = frame.data[fidx + 2];
+
+      if (prob > 0.55 && isSkyColor(r, g, b)) {
+        skyPixels++;
+        mask[idx] = 0;
+        mask[idx + 1] = 150;
+        mask[idx + 2] = 255;
+        mask[idx + 3] = 130;
+      } else {
+        mask[idx + 3] = 0;
+      }
+    }
+  }
+
+  const confidence = (skyPixels / totalPixels) * 100;
+
+  if (confidence >= 40) {
+    label.style.display = "block";
+    label.textContent = `SKY (${confidence.toFixed(1)}%)`;
+  } else {
+    label.style.display = "none";
+  }
+
+  const imgData = new ImageData(mask, W, H);
+  const tmp = document.createElement("canvas");
+  tmp.width = W;
+  tmp.height = H;
+  tmp.getContext("2d").putImageData(imgData, 0, 0);
+
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+  ctx.drawImage(tmp, 0, 0, canvas.width, canvas.height);
+
+  requestAnimationFrame(segmentFrame);
+}
+
+// ================= START =================
+startCamera().then(segmentFrame);
+</script>
+</body>
+</html>
